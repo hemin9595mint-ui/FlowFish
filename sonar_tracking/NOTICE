@@ -1,0 +1,15 @@
+Sources and attributions
+
+The DeepSORT tracker and appearance model are adapted from ZQPei/deep_sort_pytorch.
+The upstream MIT copyright and permission notice is reproduced in LICENSE.
+https://github.com/ZQPei/deep_sort_pytorch
+
+The upstream project credits the original Deep SORT implementation.
+https://github.com/nwojke/deep_sort
+
+sort/preprocessing.py adapts the PyImageSearch fast non-maximum suppression
+implementation to include detection confidence scores.
+http://www.pyimagesearch.com/2015/02/16/faster-non-maximum-suppression-python/
+
+The chi2inv95 lookup table in sort/kalman_filter.py uses values from the
+MATLAB/Octave chi2inv function.
