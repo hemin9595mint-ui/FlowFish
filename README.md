@@ -10,13 +10,13 @@
 
 ## English
 
-Flowfish detects fish in imaging sonar frames and assigns track IDs across a sequence. A single call to the detector applies both fixed-background filtering and environmental interference suppression. The tracker then associates detections across frames.
+FlowFish detects and tracks fish in imaging sonar. The paper model takes a current frame and a fish-free reference from the same sonar view in one detector call. Sequence runs can also record line-crossing events.
 
 ### How a frame is processed
 
-1. **Reference filtering.** FishDiff compares the smoothed image gradients of the current frame with those of a fixed background from the same sonar view. It uses the difference to weight the current frame.
-2. **Fish detection.** Inside YOLOv5, the Echo Cluster Residual Module (ECRM) uses local echo statistics at several spatial scales to distinguish clustered echoes from isolated speckle. The detector returns fish boxes and confidence scores in the original image coordinates.
-3. **Tracking.** Farnebäck optical flow between consecutive **original** frames estimates motion inside each detection box. DeepSORT combines the resulting detections with appearance features and a motion model to assign track IDs.
+1. **Difference Feature Enhancement Module (DFEM).** A shared shallow encoder extracts features from the current frame and reference. The module fuses the current-frame features with their absolute difference from the reference and adds a learned, scaled residual.
+2. **Multi-Scale Echo Cluster Consistency Module (MECCM).** At the P2 stage, the detector encodes three local echo-density maps (3, 7 and 15 pixels), their cross-scale persistence, stability and combined consistency. The resulting residual modulates the features used for detection.
+3. **Tracking.** Farnebäck flow between consecutive original frames predicts a center from each previous track box. DeepSORT uses a Hungarian assignment with appearance, Kalman and size-normalized flow distances. Following a missed observation, matching uses the available appearance and Kalman cues. The three weights default to equal values and can be set in the local tracker settings (`association.weights`, in that order).
 
 ### Sample dataset
 
@@ -51,18 +51,30 @@ With the resources in place, run detection on a public sample image.
 python run.py --source dataset_sample/images/val/fish_075.jpg --device cpu
 ```
 
-For tracking, pass a video, an ordered directory of consecutive frames, or a MOT sequence directory containing `img1/` to `--source`. To use the sequence specified in the local settings, run `python run.py`. Use `--background` for a reference from a different sonar view, `--weights` for the detector checkpoint, and `--reid-weights` for the appearance checkpoint.
+For tracking, pass a video, an ordered directory of consecutive frames, or a MOT sequence directory containing `img1/` to `--source`. Use `--background` to supply a fish-free reference for that view. Use `--weights` for a trained detector and `--reid-weights` for the appearance checkpoint. By default the detector looks for `weights/flowfish_paper.pt` under the local resource directory, then falls back to the historical `weights/fish_ecrm.pt` and its original processing. The console identifies the loaded architecture. To replay the previous tracker, pass `--association-mode legacy`.
 
 Results go to `runs/<input-name>/` under the local resource directory, or to the root set by `--output`. `detections.csv` records each frame's boxes and confidence scores. `tracks.txt` stores confirmed tracks in ten-column MOT format. The overlay is saved as `annotated.mp4` for a sequence or `annotated.jpg` for a single image.
 
+### Count and evaluate line crossings
+
+Set the counting segment and movement threshold for the view being evaluated. The example below uses a vertical segment in the middle of the image and a minimum displacement of 2% of the image diagonal. These are example settings. The manuscript does not specify the endpoints or threshold.
+
+```shell
+python run.py --source clip.mp4 --background reference.png --count-line 0.5 0 0.5 1 --min-displacement 0.02
+python counting.py held_out_sequences.csv
+```
+
+Each run writes `crossings.csv` with the frame and track ID for each crossing in either direction. The counter checks consecutive observed centers, retains crossings on tracks that become confirmed, and requires the maximum displacement from the first observed center to meet the specified threshold. A touch without a change of side produces no event.
+
+For evaluation, supply a CSV with columns `sequence,gt_count,crossings_file`, one row per held-out sequence and method run, including sequences with zero events. Use a separate manifest per method. Each row pairs an annotated crossing count with the path to the corresponding run's event file, relative to the manifest or absolute. The evaluator reports the number of sequences, total annotated and predicted counts, and MAE and RMSE over the individual sequence errors.
+
 ### Train and evaluate
 
-Prepare a local YOLO dataset descriptor. For the public sample, point its dataset root to `dataset_sample/`, use `images/train` and `images/val` as the two splits, and define class `0` as `fish`. The following PowerShell example enables FishDiff for both training and validation. Replace the paths with your local files. Use `FISH_PREV` to select a different reference background.
+Prepare a local YOLO dataset descriptor. For the public sample, point its dataset root to `dataset_sample/`, use `images/train` and `images/val` as the two splits, and define class `0` as `fish`. Train the paper architecture with `--paper`. A historical FlowFish P2 checkpoint can initialize compatible layers. The learned DFEM and six-map MECCM require training. Replace the paths below with local files. For multiple sonar views, the training and validation `--background` argument also accepts a private CSV with columns `image,reference` mapping each frame to its fish-free reference. Relative paths are resolved from the CSV's directory.
 
 ```powershell
-$env:FISHDIFF = "1"
-python -m sonar_detection.train --data "D:\local-data\fish.yaml" --hyp "D:\local-data\hyp.yaml" --weights "D:\local-models\detector.pt"
-python -m sonar_detection.val --data "D:\local-data\fish.yaml" --weights "D:\local-models\best.pt"
+python -m sonar_detection.train --paper --background "D:\local-data\references.csv" --data "D:\local-data\fish.yaml" --hyp "D:\local-data\hyp.yaml" --weights "D:\local-models\fish_ecrm.pt"
+python -m sonar_detection.val --background "D:\local-data\references.csv" --data "D:\local-data\fish.yaml" --weights "D:\local-models\best.pt"
 ```
 
 ### Licenses and credits
@@ -71,13 +83,13 @@ Third-party terms and upstream credits are provided with the respective modules.
 
 ## 简体中文
 
-Flowfish 从成像声呐帧中检测鱼体，并为序列中持续出现的鱼体分配轨迹 ID。一次检测调用会依次完成固定背景滤波和环境干扰抑制，随后由跟踪器关联相邻帧中的目标。
+FlowFish 在成像声呐序列中检测并跟踪鱼体。论文版检测器在一次调用中接收当前帧和同一机位的无鱼参考图，依次完成差异特征增强和多尺度回波一致性建模。处理视频时还可以统计过线事件。
 
 ### 一帧声呐图像如何处理
 
-1. **参考背景滤波。** FishDiff 比较当前帧与同一机位固定背景的平滑梯度，根据梯度差对当前帧加权。
-2. **鱼体检测。** YOLOv5 内部的回波聚集残差模块（ECRM）在多个空间尺度上统计局部回波，用于区分聚集回波和孤立散斑。检测器返回原图坐标系中的鱼体框和置信度。
-3. **跨帧跟踪。** Farnebäck 光流使用相邻两帧的**原始图像**估计各检测框内的运动。DeepSORT 再结合检测结果、外观特征和运动模型，为鱼体分配轨迹 ID。
+1. **差异特征增强（DFEM）。** 共享的浅层编码器分别提取当前帧和参考图的特征。模块将当前帧特征与两者的绝对差异特征融合，通过可学习的缩放系数将增强量加回当前帧特征。
+2. **多尺度回波簇一致性建模（MECCM）。** 检测器在 P2 层计算 3、7、15 三种邻域的回波密度，并将三张密度图与跨尺度持续性、稳定性和综合一致性一起编码，以残差方式增强检测特征。
+3. **跨帧跟踪。** Farnebäck 光流从相邻原始帧估计上一帧轨迹框内的平均位移。DeepSORT 结合外观距离、卡尔曼距离和按目标尺度归一化的光流距离进行匈牙利匹配。上一帧缺少观测时，使用外观和卡尔曼信息关联。三项权重默认为等权，可在本地跟踪设置的 `association.weights` 中按上述顺序调整。
 
 ### 公开数据样例
 
@@ -112,18 +124,30 @@ $env:FLOWFISH_ASSETS = "D:\local-assets"
 python run.py --source dataset_sample/images/val/fish_075.jpg --device cpu
 ```
 
-跟踪鱼体时，将 `--source` 指向视频、按帧编号排列的连续图像目录，或含 `img1/` 的 MOT 序列目录。直接运行 `python run.py` 会处理本地配置指定的序列。更换声呐视角时，用 `--background` 指定相应的参考背景。用 `--weights` 和 `--reid-weights` 可分别指定检测权重和外观特征权重。
+跟踪鱼体时，将 `--source` 指向视频、按帧编号排列的连续图像目录，或含 `img1/` 的 MOT 序列目录。用 `--background` 指定同一机位的无鱼背景。用 `--weights` 和 `--reid-weights` 分别指定检测权重和外观特征权重。检测器默认优先加载本地资源目录中的 `weights/flowfish_paper.pt`；若缺少该文件，则加载历史权重 `weights/fish_ecrm.pt`，沿用其原有检测结构。运行时会显示实际加载的结构。复跑旧版跟踪时，指定 `--association-mode legacy`。
 
 结果默认保存在本地资源目录的 `runs/<输入名>/`，也可通过 `--output` 指定输出根目录。`detections.csv` 记录逐帧检测框和置信度，`tracks.txt` 以 MOT 十列格式保存已确认的轨迹。序列的标注视频保存为 `annotated.mp4`，单张图片的标注结果保存为 `annotated.jpg`。
 
+### 过线计数与评估
+
+针对待评估的机位指定计数线和轨迹位移阈值。以下示例使用画面中央的竖直线段，最小位移取图像对角线的 2%。论文未给出端点和阈值的具体数值，这里仅作命令演示。
+
+```shell
+python run.py --source clip.mp4 --background reference.png --count-line 0.5 0 0.5 1 --min-displacement 0.02
+python counting.py held_out_sequences.csv
+```
+
+每段视频的 `crossings.csv` 保存每次双向过线对应的帧号和轨迹 ID。计数器检查连续帧中实际观测到的中心，保留最终得到确认的轨迹，要求中心相对首次观测的最大位移达到指定阈值。仅接触线段后原路返回时不计数。
+
+每种方法使用一份含 `sequence,gt_count,crossings_file` 三列的 CSV，每个测试序列占一行，包括零过线序列。分别填入序列名、人工标注的过线总数和对应运行的事件文件路径，路径可为绝对路径或相对于该 CSV 的路径。评估命令输出序列数、标注与预测总数，并按逐序列误差计算 MAE 和 RMSE。
+
 ### 训练与验证
 
-在本地准备 YOLO 数据集描述文件。使用公开样例时，将数据集根目录指向 `dataset_sample/`，训练和验证路径分别设为 `images/train` 和 `images/val`，类别 `0` 的名称设为 `fish`。以下 PowerShell 示例为训练和验证同时启用 FishDiff。请将命令中的路径换成本地文件路径。需要更换参考背景时，可设置 `FISH_PREV`。
+在本地准备 YOLO 数据集描述文件。使用公开样例时，将数据集根目录指向 `dataset_sample/`，训练和验证路径分别设为 `images/train` 和 `images/val`，类别 `0` 的名称设为 `fish`。使用 `--paper` 训练论文结构，可用历史 FlowFish P2 权重初始化形状兼容的层。可学习的 DFEM 和六图 MECCM 需要训练。请将下例路径换成本地文件。数据跨多个机位时，训练和验证的 `--background` 可使用本地 CSV，列名为 `image,reference`，逐帧指定对应的无鱼参考图，相对路径以 CSV 所在目录为基准。
 
 ```powershell
-$env:FISHDIFF = "1"
-python -m sonar_detection.train --data "D:\local-data\fish.yaml" --hyp "D:\local-data\hyp.yaml" --weights "D:\local-models\detector.pt"
-python -m sonar_detection.val --data "D:\local-data\fish.yaml" --weights "D:\local-models\best.pt"
+python -m sonar_detection.train --paper --background "D:\local-data\references.csv" --data "D:\local-data\fish.yaml" --hyp "D:\local-data\hyp.yaml" --weights "D:\local-models\fish_ecrm.pt"
+python -m sonar_detection.val --background "D:\local-data\references.csv" --data "D:\local-data\fish.yaml" --weights "D:\local-models\best.pt"
 ```
 
 ### 许可证与来源

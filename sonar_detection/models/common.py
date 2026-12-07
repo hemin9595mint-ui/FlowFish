@@ -71,6 +71,29 @@ class Conv(nn.Module):
         return self.act(self.conv(x))
 
 
+class DFEM(nn.Module):
+    def __init__(self, c1, c2, k=3, s=1, p=None):
+        super().__init__()
+        if c1 != 6:
+            raise ValueError("DFEM requires reference RGB and current RGB, in that order")
+        self.shallow = nn.Sequential(Conv(3, c2, k, s, p), Conv(c2, c2, 3))
+        self.current = Conv(c2, c2, 3)
+        self.difference = Conv(c2, c2, 3)
+        self.fusion = Conv(2 * c2, c2, 1)
+        self.enhancement = Conv(c2, c2, 3)
+        self.alpha_d = nn.Parameter(torch.tensor(0.1))
+
+    def forward(self, x):
+        if x.ndim != 4 or x.shape[1] != 6:
+            raise ValueError("DFEM expects a [batch, 6, height, width] reference/current RGB pair")
+        reference, current = x.chunk(2, dim=1)
+        features = self.shallow(torch.cat((reference, current), dim=0))
+        reference, current = features.chunk(2, dim=0)
+        difference = self.difference((current - reference).abs())
+        fused = self.fusion(torch.cat((self.current(current), difference), dim=1))
+        return current + self.alpha_d.tanh() * self.enhancement(fused)
+
+
 class DWConv(Conv):
 
     def __init__(self, c1, c2, k=1, s=1, d=1, act=True):
@@ -179,6 +202,8 @@ class C3(nn.Module):
 
 class EchoClusterResidual(nn.Module):
 
+    legacy_descriptors = True
+
     def __init__(
         self,
         channels,
@@ -209,7 +234,7 @@ class EchoClusterResidual(nn.Module):
 
         self.prior_encoder = nn.Sequential(
             nn.Conv2d(
-                4,
+                4 if self.legacy_descriptors else len(self.scales) + 3,
                 hidden,
                 kernel_size=3,
                 stride=1,
@@ -263,14 +288,7 @@ class EchoClusterResidual(nn.Module):
             count_include_pad=False,
         )
 
-    def forward(self, x):
-        if x.ndim != 4:
-            raise ValueError(
-                f"ECRM expects BCHW input, got shape {tuple(x.shape)}"
-            )
-
-        energy = x.abs().mean(dim=1, keepdim=True)
-
+    def _density_maps(self, energy, legacy):
         densities = []
         local_stds = []
 
@@ -311,8 +329,12 @@ class EchoClusterResidual(nn.Module):
             )
 
             densities.append(density)
-            local_stds.append(local_std)
+            if legacy:
+                local_stds.append(local_std)
+        return densities, local_stds
 
+    @staticmethod
+    def _legacy_prior(densities, local_stds):
         persistence = torch.ones_like(densities[0])
 
         for density in densities:
@@ -343,7 +365,7 @@ class EchoClusterResidual(nn.Module):
             + 1e-4
         )
 
-        prior_maps = torch.cat(
+        return torch.cat(
             (
                 persistence,
                 isolated_response,
@@ -353,7 +375,25 @@ class EchoClusterResidual(nn.Module):
             dim=1,
         )
 
-        prior_feature = self.prior_encoder(prior_maps)
+    def forward(self, x):
+        if x.ndim != 4:
+            raise ValueError(f"ECRM expects BCHW input, got shape {tuple(x.shape)}")
+        legacy = self.legacy_descriptors
+        stats = x.float() if not legacy and x.dtype in (torch.float16, torch.bfloat16) else x
+        energy = stats.abs().mean(dim=1, keepdim=True)
+        densities, local_stds = self._density_maps(energy, legacy)
+        if legacy:
+            prior_maps = self._legacy_prior(densities, local_stds)
+        else:
+            density_maps = torch.cat(densities, dim=1)
+            log_densities = density_maps.clamp_min(torch.finfo(density_maps.dtype).tiny).log()
+            persistence = log_densities.mean(dim=1, keepdim=True).exp()
+            persistence = persistence.masked_fill((density_maps == 0).any(dim=1, keepdim=True), 0.)
+            scale_variance = density_maps.var(dim=1, unbiased=False, keepdim=True)
+            stability = (-scale_variance).exp()
+            consistency = persistence * stability
+            prior_maps = torch.cat((density_maps, persistence, stability, consistency), dim=1)
+        prior_feature = self.prior_encoder(prior_maps.to(x.dtype))
         local_feature = self.feature_branch(x)
 
         modulation = torch.tanh(prior_feature)
@@ -363,7 +403,19 @@ class EchoClusterResidual(nn.Module):
         return x + torch.tanh(self.alpha) * residual
 
 
+class MECCM(EchoClusterResidual):
+
+    legacy_descriptors = False
+
+    def __init__(self, channels, hidden_ratio=None, scales=(3, 7, 15)):
+        if tuple(scales) != (3, 7, 15):
+            raise ValueError("MECCM requires the three neighborhoods (3, 7, 15)")
+        super().__init__(channels, hidden_ratio=hidden_ratio, scales=scales)
+
+
 class C3ECRM(C3):
+
+    echo_module = EchoClusterResidual
 
     def __init__(
         self,
@@ -384,7 +436,7 @@ class C3ECRM(C3):
             e,
         )
 
-        self.ecrm = EchoClusterResidual(
+        self.ecrm = self.echo_module(
             channels=c2,
             hidden_ratio=hidden_ratio,
         )
@@ -392,6 +444,12 @@ class C3ECRM(C3):
     def forward(self, x):
         x = super().forward(x)
         return self.ecrm(x)
+
+
+class C3MECCM(C3ECRM):
+
+    echo_module = MECCM
+
 
 class SAFG(nn.Module):
 

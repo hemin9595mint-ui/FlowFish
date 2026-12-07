@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 
 
-def compute_flow(prev_bgr, curr_bgr, scale, mag_thresh, compensate_global, morph_kernel, farneback):
+def _estimate_field(prev_bgr, curr_bgr, scale, farneback):
     h0, w0 = curr_bgr.shape[:2]
     scale = float(np.clip(scale, 0.1, 1.0))
 
@@ -17,7 +17,51 @@ def compute_flow(prev_bgr, curr_bgr, scale, mag_thresh, compensate_global, morph
     prev_gray = cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY)
     curr_gray = cv2.cvtColor(curr, cv2.COLOR_BGR2GRAY)
 
-    flow = cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, **farneback)
+    return cv2.calcOpticalFlowFarneback(prev_gray, curr_gray, None, **farneback)
+
+
+def displacement_field(prev_bgr, curr_bgr, scale, farneback):
+    field = _estimate_field(prev_bgr, curr_bgr, scale, farneback)
+    height, width = curr_bgr.shape[:2]
+    rows, cols = field.shape[:2]
+    if (rows, cols) != (height, width):
+        field = cv2.resize(field, (width, height), interpolation=cv2.INTER_LINEAR)
+        field[..., 0] *= width / cols
+        field[..., 1] *= height / rows
+    return field
+
+
+def _box_region(image, xyxy):
+    height, width = image.shape[:2]
+    x1, y1 = np.floor(xyxy[:2]).astype(int)
+    x2, y2 = np.ceil(xyxy[2:]).astype(int)
+    return image[max(0, y1):max(0, min(height, y2)), max(0, x1):max(0, min(width, x2))]
+
+
+def mean_motion_support(boxes, field):
+    magnitude = np.hypot(field[..., 0], field[..., 1])
+    peak = magnitude.max()
+    if peak > 0:
+        magnitude /= peak
+    return np.array([_box_region(magnitude, box).mean() for box in boxes], dtype=np.float32)
+
+
+def predict_flow_center(track, field):
+    xyxy = track.to_tlbr()
+    if track.time_since_update or not np.isfinite(xyxy).all():
+        return None
+    size = xyxy[2:] - xyxy[:2]
+    region = _box_region(field, xyxy)
+    if np.any(size <= 0) or not region.size or not np.isfinite(region).all():
+        return None
+    displacement = region.mean(axis=(0, 1), dtype=np.float64)
+    return (xyxy[:2] + xyxy[2:]) / 2 + displacement, np.sqrt(size.prod()) + 1e-6
+
+
+def compute_flow(prev_bgr, curr_bgr, scale, mag_thresh, compensate_global, morph_kernel, farneback):
+    h0, w0 = curr_bgr.shape[:2]
+    scale = float(np.clip(scale, 0.1, 1.0))
+    flow = _estimate_field(prev_bgr, curr_bgr, scale, farneback)
 
     if compensate_global:
         flow[..., 0] -= np.median(flow[..., 0])

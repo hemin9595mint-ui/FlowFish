@@ -34,7 +34,8 @@ class Albumentations:
                 A.RandomGamma(p=0.0),
                 A.ImageCompression(quality_lower=75, p=0.0),
             ]
-            self.transform = A.Compose(T, bbox_params=A.BboxParams(format="yolo", label_fields=["class_labels"]))
+            self.transform = A.Compose(T, bbox_params=A.BboxParams(format="yolo", label_fields=["class_labels"]),
+                                       additional_targets={"reference": "image"})
 
             LOGGER.info(prefix + ", ".join(f"{x}".replace("always_apply=False, ", "") for x in T if x.p))
         except ImportError:
@@ -44,8 +45,12 @@ class Albumentations:
 
     def __call__(self, im, labels, p=1.0):
         if self.transform and random.random() < p:
-            new = self.transform(image=im, bboxes=labels[:, 1:], class_labels=labels[:, 0])
-            im, labels = new["image"], np.array([[c, *b] for c, b in zip(new["class_labels"], new["bboxes"])])
+            images = {"image": im[:, :, :3]}
+            if im.shape[2] == 6:
+                images["reference"] = im[:, :, 3:]
+            new = self.transform(**images, bboxes=labels[:, 1:], class_labels=labels[:, 0])
+            im = np.concatenate((new["image"], new["reference"]), axis=2) if "reference" in new else new["image"]
+            labels = np.array([[c, *b] for c, b in zip(new["class_labels"], new["bboxes"])])
         return im, labels
 
 
@@ -61,6 +66,11 @@ def denormalize(x, mean=IMAGENET_MEAN, std=IMAGENET_STD):
 
 def augment_hsv(im, hgain=0.5, sgain=0.5, vgain=0.5):
     if hgain or sgain or vgain:
+        if im.shape[2] == 6:
+            stacked = np.concatenate((im[:, :, :3], im[:, :, 3:]), axis=0)
+            augment_hsv(stacked, hgain, sgain, vgain)
+            im[:] = np.concatenate(np.split(stacked, 2, axis=0), axis=2)
+            return
         r = np.random.uniform(-1, 1, 3) * [hgain, sgain, vgain] + 1
         hue, sat, val = cv2.split(cv2.cvtColor(im, cv2.COLOR_BGR2HSV))
         dtype = im.dtype
@@ -159,10 +169,12 @@ def random_perspective(
 
     M = T @ S @ R @ P @ C
     if (border[0] != 0) or (border[1] != 0) or (M != np.eye(3)).any():
-        if perspective:
-            im = cv2.warpPerspective(im, M, dsize=(width, height), borderValue=(114, 114, 114))
+        warp, matrix = (cv2.warpPerspective, M) if perspective else (cv2.warpAffine, M[:2])
+        kwargs = {"dsize": (width, height), "borderValue": (114, 114, 114)}
+        if im.shape[2] == 6:
+            im = np.concatenate([warp(part, matrix, **kwargs) for part in np.split(im, 2, axis=2)], axis=2)
         else:
-            im = cv2.warpAffine(im, M[:2], dsize=(width, height), borderValue=(114, 114, 114))
+            im = warp(im, matrix, **kwargs)
 
     if n := len(targets):
         use_segments = any(x.any() for x in segments) and len(segments) == n

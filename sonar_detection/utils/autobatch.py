@@ -35,7 +35,8 @@ def autobatch(model, imgsz=640, fraction=0.8, batch_size=16):
 
     batch_sizes = [1, 2, 4, 8, 16]
     try:
-        img = [torch.empty(b, 3, imgsz, imgsz) for b in batch_sizes]
+        channels = model.yaml.get("ch", 3)
+        img = [torch.empty(b, channels, imgsz, imgsz) for b in batch_sizes]
         results = profile(img, model, n=3, device=device)
     except Exception as e:
         LOGGER.warning(f"{prefix}{e}")

@@ -711,7 +711,7 @@ def run(
 
     gs = int(max(model.stride))
     imgsz = [check_img_size(x, gs) for x in imgsz]
-    ch = next(model.parameters()).size(1)
+    ch = model.yaml.get("ch", 3)
     im = torch.zeros(batch_size, ch, *imgsz).to(device)
 
     model.eval()

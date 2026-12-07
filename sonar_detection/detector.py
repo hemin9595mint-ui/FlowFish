@@ -18,7 +18,11 @@ class FishDetector:
             imgsz = defaults["imgsz"] if imgsz is None else imgsz
             conf = defaults["confidence"] if conf is None else conf
             iou = defaults["iou"] if iou is None else iou
-        path = Path(weights) if weights is not None else private_file("weights/fish_ecrm.pt")
+        if weights is None:
+            paper_path = private_file("weights/flowfish_paper.pt")
+            path = paper_path if paper_path.is_file() else private_file("weights/fish_ecrm.pt")
+        else:
+            path = Path(weights)
         if not path.is_file():
             raise FileNotFoundError(f"Missing detection checkpoint: {path}")
         if not 0 <= conf <= 1 or not 0 <= iou <= 1 or imgsz <= 0:
@@ -33,7 +37,8 @@ class FishDetector:
         self.imgsz = check_img_size(imgsz, s=self.stride)
         self.conf, self.iou = conf, iou
         self.filter = None
-        self.has_filter = isinstance(self.model.model[0], FishDiffAttention)
+        self.paper_model = self.model.uses_dfem
+        self.has_filter = self.paper_model or isinstance(self.model.model[0], FishDiffAttention)
 
     def _input(self, frame):
         image, ratio, padding = letterbox(frame, self.imgsz, auto=True, stride=self.stride)
@@ -43,6 +48,8 @@ class FishDetector:
 
     @torch.inference_mode()
     def predict(self, frame_bgr, reference_bgr=None):
+        if self.paper_model and reference_bgr is None:
+            raise ValueError("This DFEM checkpoint requires a fish-free reference image")
         for image in [frame_bgr] if reference_bgr is None else [frame_bgr, reference_bgr]:
             if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3 or not image.size:
                 raise ValueError("Expected a nonempty uint8 BGR image")

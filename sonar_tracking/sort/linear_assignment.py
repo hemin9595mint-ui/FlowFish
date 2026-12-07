@@ -9,7 +9,7 @@ INFTY_COST = 1e+5
 
 def min_cost_matching(
         distance_metric, max_distance, tracks, detections, track_indices=None,
-        detection_indices=None):
+        detection_indices=None, prioritize_feasible=False):
     if track_indices is None:
         track_indices = np.arange(len(tracks))
     if detection_indices is None:
@@ -20,7 +20,9 @@ def min_cost_matching(
 
     cost_matrix = distance_metric(
         tracks, detections, track_indices, detection_indices)
-    cost_matrix[cost_matrix > max_distance] = max_distance + 1e-5
+    rejected_cost = ((min(cost_matrix.shape) + 1) * (max_distance + 1)
+                     if prioritize_feasible else max_distance + 1e-5)
+    cost_matrix[(cost_matrix > max_distance) | ~np.isfinite(cost_matrix)] = rejected_cost
 
     row_indices, col_indices = linear_assignment(cost_matrix)
 

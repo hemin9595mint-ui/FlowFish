@@ -21,7 +21,7 @@ import yaml
 from PIL import ExifTags, Image, ImageOps
 from torch.utils.data import DataLoader, Dataset, dataloader, distributed
 from tqdm import tqdm
-from sonar_preprocessing import FishDiffAttention, load_background
+from sonar_preprocessing import FishDiffAttention, load_backgrounds
 
 from sonar_detection.utils.augmentations import (
     Albumentations,
@@ -151,6 +151,8 @@ def create_dataloader(
     prefix="",
     shuffle=False,
     seed=0,
+    paired_reference=False,
+    background=None,
 ):
     if rect and shuffle:
         LOGGER.warning("WARNING ⚠️ --rect is incompatible with DataLoader shuffle, setting shuffle=False")
@@ -170,6 +172,8 @@ def create_dataloader(
             image_weights=image_weights,
             prefix=prefix,
             rank=rank,
+            paired_reference=paired_reference,
+            background=background,
         )
 
     batch_size = min(batch_size, len(dataset))
@@ -472,6 +476,8 @@ class LoadImagesAndLabels(Dataset):
         prefix="",
         rank=-1,
         seed=0,
+        paired_reference=False,
+        background=None,
     ):
         self.img_size = img_size
         self.augment = augment
@@ -479,10 +485,11 @@ class LoadImagesAndLabels(Dataset):
         self.image_weights = image_weights
         self.rect = False if image_weights else rect
         self.fish_filter = None
-        if os.getenv("FISHDIFF", "0") == "1":
-            self.background = load_background(os.getenv("FISH_PREV"))
+        self.paired_reference = paired_reference
+        if not paired_reference and os.getenv("FISHDIFF", "0") == "1":
             self.fish_filter = FishDiffAttention().eval()
-        self.mosaic = self.augment and not self.rect and self.fish_filter is None
+        use_background = paired_reference or self.fish_filter is not None
+        self.mosaic = self.augment and not self.rect and not use_background
         self.mosaic_border = [-img_size // 2, -img_size // 2]
         self.stride = stride
         self.path = path
@@ -584,6 +591,7 @@ class LoadImagesAndLabels(Dataset):
 
             self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(int) * stride
 
+        self.backgrounds = load_backgrounds(background or os.getenv("FISH_PREV"), self.im_files) if use_background else None
         if cache_images == "ram" and not self.check_cache_ram(prefix=prefix):
             cache_images = False
         self.ims = [None] * n
@@ -683,9 +691,12 @@ class LoadImagesAndLabels(Dataset):
 
             shape = self.batch_shapes[self.batch[index]] if self.rect else self.img_size
             img, ratio, pad = letterbox(img, shape, auto=False, scaleup=self.augment)
-            if self.fish_filter is not None:
-                reference = cv2.resize(self.background, (w, h), interpolation=cv2.INTER_LINEAR)
+            if self.backgrounds is not None:
+                reference = cv2.resize(self.backgrounds[index], (w, h), interpolation=cv2.INTER_LINEAR)
                 reference = letterbox(reference, shape, auto=False, scaleup=self.augment)[0]
+            if self.paired_reference:
+                img = np.concatenate((img, reference), axis=2)
+            elif self.fish_filter is not None:
                 rgb_pair = np.concatenate((reference[:, :, ::-1], img[:, :, ::-1]), axis=2)
                 pair = torch.from_numpy(rgb_pair.transpose(2, 0, 1)).unsqueeze(0).float() / 255
                 with torch.no_grad():

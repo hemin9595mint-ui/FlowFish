@@ -154,18 +154,24 @@ def train(hyp, opt, device, callbacks):
 
     check_suffix(weights, ".pt")
     pretrained = weights.endswith(".pt")
+    paper = getattr(opt, "paper", False)
     if pretrained:
         with torch_distributed_zero_first(LOCAL_RANK):
             weights = attempt_download(weights)
         ckpt = torch_load(weights, map_location="cpu")
-        model = Model(cfg or ckpt["model"].yaml, ch=3, nc=nc, anchors=hyp.get("anchors")).to(device)
+        model = Model(cfg or ckpt["model"].yaml, ch=3, nc=nc, anchors=hyp.get("anchors"), paper=paper).to(device)
         exclude = ["anchor"] if (cfg or hyp.get("anchors")) and not resume else []
         csd = ckpt["model"].float().state_dict()
+        if paper and ckpt["model"].yaml["backbone"][0][2] == "Conv":
+            csd.update({key.replace("model.0.", "model.0.shallow.0.", 1): value
+                        for key, value in csd.items() if key.startswith("model.0.")})
         csd = intersect_dicts(csd, model.state_dict(), exclude=exclude)
         model.load_state_dict(csd, strict=False)
         LOGGER.info(f"Transferred {len(csd)}/{len(model.state_dict())} items from {weights}")
     else:
-        model = Model(cfg, ch=3, nc=nc, anchors=hyp.get("anchors")).to(device)
+        model = Model(cfg or None, ch=3, nc=nc, anchors=hyp.get("anchors"), paper=paper).to(device)
+    paired_reference = model.uses_dfem
+    background = getattr(opt, "background", None)
     amp = check_amp(model)
 
     freeze = [f"model.{x}." for x in (freeze if len(freeze) > 1 else range(freeze[0]))]
@@ -232,6 +238,8 @@ def train(hyp, opt, device, callbacks):
         prefix=colorstr("train: "),
         shuffle=True,
         seed=opt.seed,
+        paired_reference=paired_reference,
+        background=background,
     )
     labels = np.concatenate(dataset.labels, 0)
     mlc = int(labels[:, 0].max())
@@ -251,6 +259,8 @@ def train(hyp, opt, device, callbacks):
             workers=workers * 2,
             pad=0.5,
             prefix=colorstr("val: "),
+            paired_reference=paired_reference,
+            background=background,
         )[0]
 
         if not resume:
@@ -355,7 +365,7 @@ def train(hyp, opt, device, callbacks):
                     ("%11s" * 2 + "%11.4g" * 5)
                     % (f"{epoch}/{epochs - 1}", mem, *mloss, targets.shape[0], imgs.shape[-1])
                 )
-                callbacks.run("on_train_batch_end", model, ni, imgs, targets, paths, list(mloss))
+                callbacks.run("on_train_batch_end", model, ni, imgs[:, -3:], targets, paths, list(mloss))
                 if callbacks.stop_training:
                     return
 
@@ -452,6 +462,8 @@ def parse_opt(known=False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--weights", type=str, default=private_file("weights/fish_ecrm.pt"), help="initial weights path")
     parser.add_argument("--cfg", type=str, default="", help="model.yaml path")
+    parser.add_argument("--paper", action="store_true", help="train the DFEM and MECCM architecture on the FlowFish P2 backbone")
+    parser.add_argument("--background", help="fish-free reference image or image,reference CSV for training and validation")
     parser.add_argument("--data", type=str, default=private_file("sonar_detection/data/data.yaml"), help="dataset.yaml path")
     parser.add_argument("--hyp", type=str, default=private_file("sonar_detection/data/hyps/hyp.scratch-low.yaml"), help="hyperparameters path")
     parser.add_argument("--epochs", type=int, default=100, help="total training epochs")
@@ -526,7 +538,7 @@ def main(opt, callbacks=Callbacks()):
             str(opt.weights),
             str(opt.project),
         )
-        assert len(opt.cfg) or len(opt.weights), "either --cfg or --weights must be specified"
+        assert opt.paper or len(opt.cfg) or len(opt.weights), "specify --paper, --cfg, or --weights"
         if opt.evolve:
             if opt.project == str(private_file("runs/train")):
                 opt.project = str(private_file("runs/evolve"))

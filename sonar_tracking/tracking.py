@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from flowfish_assets import private_file, read_private_json
-from .flow import apply_flow_prior, box_motion_support, compute_flow
+from .flow import apply_flow_prior, box_motion_support, compute_flow, displacement_field, mean_motion_support
 from .reid_model import Net
 from .sort.detection import Detection
 from .sort.nn_matching import NearestNeighborDistanceMetric
@@ -13,9 +13,12 @@ from .sort.tracker import Tracker
 
 class FlowTracker:
 
-    def __init__(self, checkpoint=None, device="cpu", min_confidence=None):
+    def __init__(self, checkpoint=None, device="cpu", min_confidence=None, association_mode=None):
         self.settings = read_private_json("tracking.json")
         self.association = self.settings["association"]
+        self.association_mode = self.association.get("mode", "paper") if association_mode is None else association_mode
+        if self.association_mode not in {"paper", "legacy"}:
+            raise ValueError("Association mode must be 'paper' or 'legacy'")
         if checkpoint is None:
             checkpoint = private_file("weights/ckpt.t7")
         device_name = str(device)
@@ -28,6 +31,8 @@ class FlowTracker:
         self.net = Net(reid=True)
         self.net.load_state_dict(weights.get("net_dict", weights))
         self.net.to(self.device)
+        if self.association_mode == "paper":
+            self.net.eval()
         self.min_confidence = self.association["min_confidence"] if min_confidence is None else min_confidence
         self.reset()
 
@@ -35,7 +40,14 @@ class FlowTracker:
         self.previous = None
         cfg = self.association
         metric = NearestNeighborDistanceMetric("cosine", cfg["matching_threshold"], cfg["feature_budget"])
-        self.tracker = Tracker(metric, cfg["max_iou_distance"], cfg["max_age"], cfg["n_init"])
+        weights = cfg.get("weights", (1 / 3, 1 / 3, 1 / 3)) if self.association_mode == "paper" else None
+        self.tracker = Tracker(metric, cfg["max_iou_distance"], cfg["max_age"], cfg["n_init"],
+                               weights, cfg.get("joint_threshold"))
+
+    @property
+    def observations(self):
+        return [(t.track_id, *t.observed_center, t.is_confirmed())
+                for t in self.tracker.tracks if t.time_since_update == 0]
 
     @torch.no_grad()
     def _features(self, frame, boxes):
@@ -68,10 +80,20 @@ class FlowTracker:
                  & (boxes[:, 3] - boxes[:, 1] >= self.association["min_box_height"]))
         boxes, scores, classes = boxes[valid], rows[valid, 4], rows[valid, 5]
 
+        field = None
+        ranking = scores
         if self.previous is not None and len(boxes):
-            magnitude, mask = compute_flow(self.previous, frame, **self.settings["flow"])
-            support = box_motion_support(boxes, magnitude, mask, width, height, self.settings["inner_ratio"])
-            boxes, scores, classes, _ = apply_flow_prior(boxes, scores, classes, support, **self.settings["gate"])
+            flow_cfg = self.settings["flow"]
+            if self.association_mode == "paper":
+                field = displacement_field(self.previous, frame, flow_cfg["scale"], flow_cfg["farneback"])
+                support = mean_motion_support(boxes, field)
+                boost = self.settings.get("gate", {}).get("flow_conf_boost", 0)
+                ranking = scores + boost * support * (1 - scores)
+            else:
+                magnitude, mask = compute_flow(self.previous, frame, **flow_cfg)
+                support = box_motion_support(boxes, magnitude, mask, width, height, self.settings["inner_ratio"])
+                boxes, scores, classes, _ = apply_flow_prior(boxes, scores, classes, support, **self.settings["gate"])
+                ranking = scores
 
         measurements = []
         if len(boxes):
@@ -79,11 +101,11 @@ class FlowTracker:
             tlwh = boxes.copy()
             tlwh[:, 2:] -= tlwh[:, :2]
             eligible = np.flatnonzero(scores > self.min_confidence)
-            keep = non_max_suppression(tlwh[eligible], self.association["nms_overlap"], scores[eligible])
+            keep = non_max_suppression(tlwh[eligible], self.association["nms_overlap"], ranking[eligible])
             measurements = [Detection(tlwh[i], scores[i], classes[i], features[i])
                             for i in eligible[keep]]
 
-        self.tracker.predict()
+        self.tracker.predict(field)
         self.tracker.update(measurements)
         self.previous = frame.copy()
         confirmed = []

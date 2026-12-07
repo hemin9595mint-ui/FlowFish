@@ -529,7 +529,16 @@ def check_amp(model):
         return False
     im = np.random.default_rng(0).integers(0, 256, (640, 640, 3), dtype=np.uint8)
     try:
-        assert amp_allclose(deepcopy(model), im)
+        if getattr(model, "uses_dfem", False):
+            probe = deepcopy(model).eval()
+            pair = torch.rand((1, 6, 256, 256), device=device)
+            with torch.inference_mode():
+                full = probe(pair)[0]
+                with torch.cuda.amp.autocast():
+                    mixed = probe(pair)[0]
+            assert torch.allclose(full, mixed.float(), atol=0.5, rtol=0.01)
+        else:
+            assert amp_allclose(deepcopy(model), im)
         LOGGER.info(f"{prefix}checks passed ✅")
         return True
     except Exception:

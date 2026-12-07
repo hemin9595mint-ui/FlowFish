@@ -111,6 +111,7 @@ def run(
     plots=True,
     callbacks=Callbacks(),
     compute_loss=None,
+    background=None,
 ):
     training = model is not None
     if training:
@@ -151,7 +152,8 @@ def run(
                 f"{weights} ({ncm} classes) trained on different --data than what you passed ({nc} "
                 f"classes). Pass correct combination of --weights and --data that are trained together."
             )
-        model.warmup(imgsz=(1 if pt else batch_size, 3, imgsz, imgsz))
+        paired_reference = pt and getattr(model.model, "uses_dfem", False)
+        model.warmup(imgsz=(1 if pt else batch_size, 6 if paired_reference else 3, imgsz, imgsz))
         pad, rect = (0.0, False) if task == "speed" else (0.5, pt)
         task = task if task in ("train", "val", "test") else "val"
         dataloader = create_dataloader(
@@ -164,6 +166,8 @@ def run(
             rect=rect,
             workers=workers,
             prefix=colorstr(f"{task}: "),
+            paired_reference=paired_reference,
+            background=background,
         )[0]
 
     seen = 0
@@ -194,6 +198,7 @@ def run(
 
         if compute_loss:
             loss += compute_loss(train_out, targets)[1]
+        im = im[:, -3:]
 
         targets[:, 2:] *= torch.tensor((width, height, width, height), device=device)
         lb = [targets[targets[:, 0] == i, 1:] for i in range(nb)] if save_hybrid else []
@@ -265,7 +270,7 @@ def run(
     fps = 1000.0 / total_time if total_time > 0 else 0.0
 
     if not training:
-        shape = (batch_size, 3, imgsz, imgsz)
+        shape = (batch_size, 6 if paired_reference else 3, imgsz, imgsz)
         LOGGER.info(f"Speed: %.1fms pre-process, %.1fms inference, %.1fms NMS per image at shape {shape}" % t)
         LOGGER.info(f"FPS: {fps:.2f}")
 
@@ -340,6 +345,7 @@ def run(
 
 def parse_opt():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--background", help="fish-free reference image or image,reference CSV for paired evaluation")
     parser.add_argument("--data", type=str, default=private_file("sonar_detection/data/data.yaml"), help="dataset.yaml path")
     parser.add_argument("--weights", nargs="+", type=str, default=private_file("weights/fish_ecrm.pt"), help="model path(s)")
     parser.add_argument("--batch-size", type=int, default=32, help="batch size")

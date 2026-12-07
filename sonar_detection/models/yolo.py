@@ -22,6 +22,8 @@ from sonar_detection.models.common import (
     C3,
     FishDiffAttention,
     C3ECRM,
+    C3MECCM,
+    DFEM,
     C3SFEM,
     C3SPP,
     C3TR,
@@ -196,12 +198,12 @@ class BaseModel(nn.Module):
 
 class DetectionModel(BaseModel):
 
-    def __init__(self, cfg=None, ch=3, nc=None, anchors=None):
+    def __init__(self, cfg=None, ch=3, nc=None, anchors=None, paper=False):
         super().__init__()
         if cfg is None:
             cfg = private_file("sonar_detection/models/yolov5n.yaml")
         if isinstance(cfg, dict):
-            self.yaml = cfg
+            self.yaml = deepcopy(cfg)
         else:
             import yaml
 
@@ -209,6 +211,17 @@ class DetectionModel(BaseModel):
             with open(cfg, encoding="ascii", errors="ignore") as f:
                 self.yaml = yaml.safe_load(f)
 
+        if paper:
+            backbone = self.yaml["backbone"]
+            if backbone[0][2] not in ("Conv", "DFEM") or not any(
+                layer[2] in ("C3ECRM", "C3MECCM") for layer in backbone
+            ):
+                raise ValueError("--paper requires the FlowFish P2 backbone with a C3ECRM or C3MECCM layer")
+            backbone[0][2] = "DFEM"
+            for layer in backbone:
+                if layer[2] == "C3ECRM":
+                    layer[2] = "C3MECCM"
+            self.yaml["ch"] = 6
         ch = self.yaml["ch"] = self.yaml.get("ch", ch)
         if nc and nc != self.yaml["nc"]:
             LOGGER.info(f"Overriding model.yaml nc={self.yaml['nc']} with nc={nc}")
@@ -237,6 +250,10 @@ class DetectionModel(BaseModel):
         initialize_weights(self)
         self.info()
         LOGGER.info("")
+
+    @property
+    def uses_dfem(self):
+        return isinstance(self.model[0], DFEM)
 
     def forward(self, x, augment=False, profile=False, visualize=False):
         if augment:
@@ -367,6 +384,7 @@ def parse_model(d, ch):
 
         if m in {
             Conv,
+            DFEM,
             GhostConv,
             Bottleneck,
             GhostBottleneck,
@@ -389,6 +407,7 @@ def parse_model(d, ch):
             C3SFEM,
 
             C3ECRM,
+            C3MECCM,
         }:
             c1 = ch[f]
             c2 = args[0]
@@ -406,6 +425,7 @@ def parse_model(d, ch):
                 C3x,
                 C3SFEM,
                 C3ECRM,
+                C3MECCM,
             }:
                 args.insert(2, n)
                 n = 1

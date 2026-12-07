@@ -267,7 +267,8 @@ def model_info(model, verbose=False, imgsz=640):
     try:
         p = next(model.parameters())
         stride = max(int(model.stride.max()), 32) if hasattr(model, "stride") else 32
-        im = torch.empty((1, p.shape[1], stride, stride), device=p.device)
+        channels = model.yaml["ch"] if hasattr(model, "yaml") and "ch" in model.yaml else p.shape[1]
+        im = torch.empty((1, channels, stride, stride), device=p.device)
         flops = thop.profile(deepcopy(model), inputs=(im,), verbose=False)[0] / 1e9 * 2
         imgsz = imgsz if isinstance(imgsz, list) else [imgsz, imgsz]
         fs = f", {flops * imgsz[0] / stride * imgsz[1] / stride:.1f} GFLOPs"

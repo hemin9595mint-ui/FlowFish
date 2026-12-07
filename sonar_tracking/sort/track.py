@@ -10,6 +10,7 @@ class Track:
     def __init__(self, mean, covariance, track_id, n_init, max_age,
                  feature=None, cls=None, mask=None):
         self.mean = mean
+        self.observed_center = mean[:2].copy()
         self.covariance = covariance
         self.track_id = track_id
         self.hits = 1
@@ -44,8 +45,9 @@ class Track:
 
     def update(self, kf, detection):
         self.mask = detection.mask
-        self.mean, self.covariance = kf.update(
-            self.mean, self.covariance, detection.to_xyah())
+        measurement = detection.to_xyah()
+        self.observed_center = measurement[:2].copy()
+        self.mean, self.covariance = kf.update(self.mean, self.covariance, measurement)
         self.features.append(detection.feature)
 
         self.hits += 1

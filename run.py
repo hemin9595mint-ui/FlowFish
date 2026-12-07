@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from counting import LineCounter
 from flowfish_assets import private_file, read_private_json
 
 IMAGE_TYPES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -20,7 +21,13 @@ def parse_args():
                         help="结果根目录，每次运行创建一个子目录")
     parser.add_argument("--weights", type=Path, help="鱼体检测权重，默认从本地资源目录读取")
     parser.add_argument("--reid-weights", type=Path, help="DeepSORT 外观特征权重")
-    parser.add_argument("--background", type=Path, help="FishDiff 参考背景图，默认从本地资源目录读取")
+    parser.add_argument("--background", type=Path, help="与当前机位对应的无鱼参考图")
+    parser.add_argument("--association-mode", choices=("paper", "legacy"),
+                        help="论文的联合关联代价，或旧版 DeepSORT 关联方式")
+    parser.add_argument("--count-line", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
+                        help="计数线段的两个端点，按图像宽、高归一化到 [0, 1]")
+    parser.add_argument("--min-displacement", type=float,
+                        help="计数所需的最小轨迹位移，占图像对角线的比例，与 --count-line 同用")
     parser.add_argument("--device", default="auto", help="auto、cpu 或 CUDA 设备编号，如 0")
     parser.add_argument("--imgsz", type=int, help="覆盖本地 YOLO 推理分辨率")
     parser.add_argument("--conf", type=float, help="覆盖本地 YOLO 检测置信度阈值")
@@ -32,6 +39,13 @@ def parse_args():
         parser.error("imgsz 须大于 0，conf 和 iou 须位于 [0, 1]")
     if args.fps is not None and not (math.isfinite(args.fps) and args.fps > 0):
         parser.error("fps 须为正数")
+    if (args.count_line is None) != (args.min_displacement is None):
+        parser.error("--count-line 与 --min-displacement 需要同时指定")
+    if args.count_line is not None and (
+        not all(0 <= v <= 1 for v in args.count_line) or args.count_line[:2] == args.count_line[2:]
+        or not 0 < args.min_displacement <= 1
+    ):
+        parser.error("计数线须有两个不同的归一化端点，最小位移须位于 (0, 1]")
     if args.source is None:
         try:
             args.source = private_file(read_private_json("detector.json")["default_source"])
@@ -110,12 +124,13 @@ def annotate(frame, detections, tracks):
     return canvas
 
 
-def process(frames, fps, single_image, folder, detector, tracker, reference):
+def process(frames, fps, single_image, folder, detector, tracker, reference,
+            count_line=None, min_displacement=None):
     import cv2
 
     count = num_detections = 0
     ids = set()
-    size = writer = None
+    size = writer = counter = None
     with ExitStack() as stack:
         csv_file = stack.enter_context((folder / "detections.csv").open("w", newline="", encoding="utf-8"))
         detections_csv = csv.writer(csv_file)
@@ -125,6 +140,8 @@ def process(frames, fps, single_image, folder, detector, tracker, reference):
             h, w = frame.shape[:2]
             if count == 1:
                 size = (w, h)
+                if count_line is not None:
+                    counter = LineCounter(count_line, size, min_displacement)
                 if not single_image:
                     writer = cv2.VideoWriter(str(folder / "annotated.mp4"),
                                              cv2.VideoWriter_fourcc(*"mp4v"), fps, (w + w % 2, h + h % 2))
@@ -135,6 +152,8 @@ def process(frames, fps, single_image, folder, detector, tracker, reference):
                 raise ValueError(f"序列第 {count} 帧的尺寸与首帧不同")
             detections = detector.predict(frame, reference_bgr=reference)
             tracks = tracker.update(frame, detections)
+            if counter is not None:
+                counter.update(count, tracker.observations)
             num_detections += len(detections)
             for x1, y1, x2, y2, conf, cls in detections:
                 detections_csv.writerow([count, int(cls), f"{conf:.6f}",
@@ -143,6 +162,10 @@ def process(frames, fps, single_image, folder, detector, tracker, reference):
                 ids.add(int(track_id))
                 mot.write(f"{count},{track_id},{x1},{y1},{x2-x1},{y2-y1},1,-1,-1,-1\n")
             canvas = annotate(frame, detections, tracks)
+            if counter is not None:
+                start = tuple(round(v) for v in counter.start)
+                end = tuple(round(v + d) for v, d in zip(counter.start, counter.vector))
+                cv2.line(canvas, start, end, (255, 180, 40), 1, cv2.LINE_AA)
             if writer is None:
                 ok, data = cv2.imencode(".jpg", canvas)
                 if not ok:
@@ -154,6 +177,9 @@ def process(frames, fps, single_image, folder, detector, tracker, reference):
                 writer.write(canvas)
     if not count:
         raise ValueError("没有解码到任何帧")
+    if counter is not None:
+        counter.write(folder / "crossings.csv")
+        print(f"过线事件 {len(counter.events)} 次")
     return count, num_detections, len(ids)
 
 
@@ -169,13 +195,17 @@ def main():
     with open_sequence(args.source) as (frames, fps, single_image):
         fps = args.fps or (fps if math.isfinite(fps) and fps > 0 else 25.0)
         detector = FishDetector(weights=args.weights, device=device, imgsz=args.imgsz, conf=args.conf, iou=args.iou)
+        print("检测权重结构：" + ("DFEM + MECCM" if detector.paper_model else "历史检测结构"))
         options = {"checkpoint": args.reid_weights} if args.reid_weights else {}
+        if args.association_mode:
+            options["association_mode"] = args.association_mode
         tracker = FlowTracker(device=device, **options)
         args.output.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output) as temporary:
             folder = Path(temporary) / "result"
             folder.mkdir()
-            count, boxes, ids = process(frames, fps, single_image, folder, detector, tracker, reference)
+            count, boxes, ids = process(frames, fps, single_image, folder, detector, tracker, reference,
+                                        args.count_line, args.min_displacement)
             name = args.source.resolve().stem
             target = args.output / name
             suffix = 1
